@@ -6,7 +6,13 @@ import { join } from 'node:path';
 import type { Readable } from 'node:stream';
 import BullQueue from 'bull';
 import { Queue as BullMQQueue } from 'bullmq';
+import {
+  FlowProducer as PostgresFlowProducer,
+  Queue as PostgresQueue,
+  createPostgresBackend,
+} from 'bullmq-v6';
 import { Cluster, Redis } from 'ioredis';
+import { Client as PgClient } from 'pg';
 import { startFakeSentinel } from './fakeSentinel';
 
 const REDIS_HOST = process.env.REDIS_HOST || 'localhost';
@@ -15,6 +21,10 @@ const REDIS_URL = `redis://${REDIS_HOST}:${REDIS_PORT}`;
 const redisOptions = { host: REDIS_HOST, port: +REDIS_PORT };
 
 const CLUSTER_NODES = process.env.REDIS_CLUSTER_NODES || '';
+const TLS_CERTS = process.env.REDIS_TLS_CERTS || '';
+const TLS_URL = process.env.REDIS_TLS_URL || '';
+const TLS_CLUSTER_NODES = process.env.REDIS_TLS_CLUSTER_NODES || '';
+const POSTGRES_URL = process.env.POSTGRES_URL || '';
 
 type BullMQConnection = NonNullable<ConstructorParameters<typeof BullMQQueue>[1]>['connection'];
 
@@ -44,9 +54,12 @@ function childEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-function spawnCli(args: string[]): ChildProcessByStdio<null, Readable, Readable> {
+function spawnCli(
+  args: string[],
+  env: NodeJS.ProcessEnv = {}
+): ChildProcessByStdio<null, Readable, Readable> {
   return spawn(process.execPath, [BIN_PATH, ...args], {
-    env: childEnv(),
+    env: { ...childEnv(), ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 }
@@ -63,9 +76,13 @@ async function startCli(
   {
     timeoutMs = DEFAULT_BANNER_TIMEOUT_MS,
     allowOpen = false,
-  }: { timeoutMs?: number; allowOpen?: boolean } = {}
+    env,
+  }: { timeoutMs?: number; allowOpen?: boolean; env?: NodeJS.ProcessEnv } = {}
 ): Promise<CliHandle> {
-  const child = spawnCli(allowOpen || args.includes('--no-open') ? args : [...args, '--no-open']);
+  const child = spawnCli(
+    allowOpen || args.includes('--no-open') ? args : [...args, '--no-open'],
+    env
+  );
   let out = '';
   let err = '';
   child.stdout.on('data', (chunk: Buffer) => {
@@ -434,6 +451,154 @@ describe('cli', () => {
       } finally {
         await cluster.del(`${CLUSTER_PREFIX}:${queueName}:id`);
       }
+    });
+  });
+
+  const describeTls = TLS_CERTS && TLS_URL && TLS_CLUSTER_NODES ? describe : describe.skip;
+
+  describeTls('over TLS, with certificates that name localhost and no IP', () => {
+    const TLS_PREFIX = '{bull-tls-e2e}';
+    const pemPath = (name: string) => join(TLS_CERTS, name);
+    const clientCertFlags = () => [
+      '--tls-ca',
+      pemPath('ca.crt'),
+      '--tls-cert',
+      pemPath('client.crt'),
+      '--tls-key',
+      pemPath('client.key'),
+    ];
+    let single: Redis;
+    let cluster: Cluster;
+
+    beforeAll(async () => {
+      const { hostname, port } = new URL(TLS_URL);
+      single = new Redis({
+        host: hostname,
+        port: Number(port),
+        maxRetriesPerRequest: null,
+        tls: {
+          ca: readFileSync(pemPath('ca.crt')),
+          cert: readFileSync(pemPath('client.crt')),
+          key: readFileSync(pemPath('client.key')),
+          servername: 'localhost',
+        },
+      });
+      cluster = new Cluster(
+        TLS_CLUSTER_NODES.split(',').map((entry) => {
+          const [host, nodePort] = entry.split(':');
+
+          return { host, port: Number(nodePort) };
+        }),
+        {
+          dnsLookup: (address, callback) => callback(null, address),
+          redisOptions: {
+            maxRetriesPerRequest: null,
+            tls: { ca: readFileSync(pemPath('ca.crt')) },
+          },
+        }
+      );
+      await Promise.all([single.ping(), cluster.ping()]);
+    }, 30000);
+
+    afterAll(async () => {
+      await Promise.all([single?.quit(), cluster?.quit()]);
+    });
+
+    async function expectServed(
+      connection: Redis | Cluster,
+      args: string[],
+      env?: NodeJS.ProcessEnv
+    ): Promise<string> {
+      const queueName = unique('tls');
+      const queue = new BullMQQueue(queueName, {
+        prefix: TLS_PREFIX,
+        connection: connection as unknown as BullMQConnection,
+      });
+      await queue.add('seed', {});
+
+      try {
+        const cli = await startCli(
+          [...args, '--prefix', TLS_PREFIX, '--scan-interval', '0', '--port', '0', '--no-retry'],
+          { env }
+        );
+
+        try {
+          const response = await fetch(`${cli.url}/api/queues`);
+          const body = (await response.json()) as {
+            queues: Array<{ name: string; counts: Record<string, number> }>;
+          };
+
+          expect(body.queues.find((entry) => entry.name === queueName)?.counts.waiting).toBe(1);
+
+          return cli.stdout() + cli.stderr();
+        } finally {
+          await cli.stop();
+        }
+      } finally {
+        await queue.obliterate({ force: true });
+        await queue.close();
+      }
+    }
+
+    it('reaches a cluster through rediss:// nodes and --tls-ca', async () => {
+      await expectServed(cluster, [
+        '--cluster',
+        TLS_CLUSTER_NODES.split(',')
+          .map((entry) => `rediss://${entry}`)
+          .join(','),
+        '--tls-ca',
+        pemPath('ca.crt'),
+      ]);
+    });
+
+    it('turns TLS on for bare cluster nodes from a CA passed as PEM text in the environment', async () => {
+      await expectServed(cluster, ['--cluster', TLS_CLUSTER_NODES], {
+        BULL_BOARD_REDIS_TLS_CA: readFileSync(pemPath('ca.crt'), 'utf8').replace(/\n/g, '\\n'),
+      });
+    });
+
+    it('presents a client certificate through a rediss:// URL, verifying by --tls-servername', async () => {
+      await expectServed(single, [
+        '--redis',
+        TLS_URL,
+        ...clientCertFlags(),
+        '--tls-servername',
+        'localhost',
+      ]);
+    });
+
+    it('connects to TLS sentinels and on to a TLS master with --sentinel-tls', async () => {
+      const { hostname, port } = new URL(TLS_URL);
+      const sentinel = await startFakeSentinel(
+        { host: hostname, port: Number(port), name: 'tlsmaster' },
+        { cert: readFileSync(pemPath('redis.crt')), key: readFileSync(pemPath('redis.key')) }
+      );
+
+      try {
+        await expectServed(single, [
+          '--sentinel',
+          `localhost:${sentinel.port}`,
+          '--sentinel-name',
+          'tlsmaster',
+          '--sentinel-tls',
+          ...clientCertFlags(),
+          '--tls-servername',
+          'localhost',
+        ]);
+        expect(sentinel.commands).toContain('SENTINEL get-master-addr-by-name');
+      } finally {
+        await sentinel.close();
+      }
+    });
+
+    it('warns when --tls-insecure turns verification off', async () => {
+      const output = await expectServed(cluster, [
+        '--cluster',
+        `rediss://${TLS_CLUSTER_NODES}`,
+        '--tls-insecure',
+      ]);
+
+      expect(output).toContain('TLS certificate verification is off');
     });
   });
 
@@ -935,13 +1100,15 @@ describe('cli', () => {
         const response = await fetch(`${cli.url}/__bull-board-cli/status`);
         const body = (await response.json()) as {
           status: string;
-          redis: string;
+          datastore: string;
+          target: string;
           attempts: number;
         };
 
         expect(response.status).toBe(200);
         expect(body.status).not.toBe('connected');
-        expect(body.redis).toBe(url);
+        expect(body.datastore).toBe('Redis');
+        expect(body.target).toBe(url);
         expect(body.attempts).toBeGreaterThan(0);
       } finally {
         await cli.stop();
@@ -961,10 +1128,10 @@ describe('cli', () => {
 
       try {
         const response = await fetch(`${cli.url}/__bull-board-cli/status`);
-        const body = (await response.json()) as { status: string; redis: string };
+        const body = (await response.json()) as { status: string; target: string };
 
         expect(response.status).toBe(200);
-        expect(body.redis).toBe(`sentinel://mymaster@127.0.0.1:${port}`);
+        expect(body.target).toBe(`sentinel://mymaster@127.0.0.1:${port}`);
       } finally {
         await cli.stop();
       }
@@ -1302,6 +1469,278 @@ describe('cli', () => {
         await queue.obliterate({ force: true }).catch(() => {});
         await queue.close().catch(() => {});
         await deleteKeysUnder(client, `bull:${name}:*`).catch(() => {});
+      }
+    });
+  });
+
+  const describePostgres = POSTGRES_URL ? describe : describe.skip;
+
+  describePostgres('against PostgreSQL', () => {
+    let pg: PgClient;
+    const schemas: string[] = [];
+
+    const schemaFor = (label: string) => {
+      const schema = `cli_e2e_${label}_${process.pid}_${schemas.length}`;
+      schemas.push(schema);
+
+      return schema;
+    };
+    const connection = (schema: string) => ({
+      connectionString: POSTGRES_URL,
+      schema,
+      migrate: true,
+    });
+    const tableSnapshot = async (schema: string) => {
+      const { rows } = await pg.query(
+        ['meta', 'job', 'scheduler', 'migration']
+          .map(
+            (table) =>
+              `SELECT '${table}' AS name, md5(coalesce(string_agg(t::text, ',' ORDER BY t::text), '')) AS hash FROM "${schema}".${table} t`
+          )
+          .join(' UNION ALL ')
+      );
+
+      return rows;
+    };
+
+    beforeAll(async () => {
+      pg = new PgClient({ connectionString: POSTGRES_URL });
+      await pg.connect();
+    });
+
+    afterAll(async () => {
+      for (const schema of schemas) {
+        await pg.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
+      }
+      await pg?.end();
+    });
+
+    it('serves queues that only have jobs, or only flow jobs, across schemas, and writes nothing', async () => {
+      const urlWithOptions = new URL(POSTGRES_URL);
+      urlWithOptions.searchParams.set('options', '-c statement_timeout=5000');
+      const main = schemaFor('main');
+      const other = schemaFor('other');
+      const plain = new PostgresQueue(
+        'plain',
+        { connection: connection(main) },
+        createPostgresBackend
+      );
+      const silent = new PostgresQueue(
+        'silent',
+        { connection: connection(main), skipMetasUpdate: true },
+        createPostgresBackend
+      );
+      const flows = new PostgresFlowProducer(
+        { connection: connection(main) },
+        createPostgresBackend
+      );
+      const elsewhere = new PostgresQueue(
+        'elsewhere',
+        { connection: connection(other) },
+        createPostgresBackend
+      );
+
+      try {
+        await plain.add('seed', {});
+        await silent.add('seed', {});
+        const flow = await flows.add({
+          name: 'parent',
+          queueName: 'flowed',
+          children: [{ name: 'child', queueName: 'flowed' }],
+        });
+        await elsewhere.add('seed', {});
+        const before = await Promise.all([tableSnapshot(main), tableSnapshot(other)]);
+
+        const cli = await startCli([
+          '--postgres',
+          urlWithOptions.toString(),
+          '--pg-schema',
+          `${main},${other}`,
+          '--scan-interval',
+          '0',
+          '--port',
+          '0',
+        ]);
+        try {
+          const body = (await (await fetch(`${cli.url}/api/queues`)).json()) as {
+            queues: Array<{ name: string; counts: Record<string, number> }>;
+          };
+          const counts = Object.fromEntries(body.queues.map((q) => [q.name, q.counts]));
+
+          expect(Object.keys(counts).sort()).toEqual(['elsewhere', 'flowed', 'plain', 'silent']);
+          expect(counts.silent.waiting).toBe(1);
+          expect(counts.flowed['waiting-children']).toBe(1);
+          expect(cli.stdout()).toContain(`Schema:     ${main}, ${other}`);
+
+          const tree = await fetch(`${cli.url}/api/queues/flowed/${flow.job.id}/flow`);
+          const { flowRoot } = (await tree.json()) as {
+            flowRoot: { name: string; children: Array<{ name: string }> };
+          };
+          expect(tree.status).toBe(200);
+          expect(flowRoot.name).toBe('parent');
+          expect(flowRoot.children.map((child) => child.name)).toEqual(['child']);
+        } finally {
+          await cli.stop();
+        }
+
+        expect(await Promise.all([tableSnapshot(main), tableSnapshot(other)])).toEqual(before);
+      } finally {
+        await Promise.all([plain.close(), silent.close(), flows.close(), elsewhere.close()]);
+      }
+    });
+
+    it('answers the API with POSTGRES_UNAVAILABLE while PostgreSQL is unreachable', async () => {
+      const port = await unusedPort();
+      const cli = await startCli([
+        '--postgres',
+        `postgres://bullmq@127.0.0.1:${port}/db`,
+        '--port',
+        '0',
+      ]);
+
+      try {
+        const response = await fetch(`${cli.url}/api/queues`);
+        const status = await (await fetch(`${cli.url}/__bull-board-cli/status`)).json();
+
+        expect(response.status).toBe(503);
+        expect(await response.json()).toEqual({
+          error: { key: 'ERRORS.POSTGRES_UNAVAILABLE' },
+          code: 'POSTGRES_UNAVAILABLE',
+        });
+        expect(status).toMatchObject({ datastore: 'PostgreSQL', status: 'unavailable' });
+      } finally {
+        await cli.stop();
+      }
+    });
+
+    it('prints its banner before a slow first connection finishes, then goes live', async () => {
+      const schema = schemaFor('slow');
+      const seeded = new PostgresQueue(
+        'slow',
+        { connection: connection(schema) },
+        createPostgresBackend
+      );
+      await seeded.add('seed', {});
+      await seeded.close();
+      const target = new URL(POSTGRES_URL);
+      const upstream = { host: target.hostname, port: Number(target.port || 5432) };
+      const port = await unusedPort();
+      const sockets = new Set<import('node:net').Socket>();
+      const slowProxy = createServer((inbound) => {
+        sockets.add(inbound);
+        inbound.pause();
+        setTimeout(() => {
+          const outbound = netConnect(upstream.port, upstream.host);
+          sockets.add(outbound);
+          inbound.pipe(outbound);
+          outbound.pipe(inbound);
+          inbound.resume();
+          outbound.on('error', () => inbound.destroy());
+          inbound.on('error', () => outbound.destroy());
+        }, 5000);
+      });
+      await new Promise<void>((resolve) => slowProxy.listen(port, '127.0.0.1', resolve));
+      target.host = `127.0.0.1:${port}`;
+
+      try {
+        const cli = await startCli(
+          ['--postgres', target.toString(), '--pg-schema', schema, '--port', '0'],
+          {
+            timeoutMs: 4000,
+          }
+        );
+
+        try {
+          const early = await (await fetch(`${cli.url}/__bull-board-cli/status`)).json();
+          expect(early).toMatchObject({ status: 'connecting', attempts: 0 });
+
+          const deadline = Date.now() + 15000;
+          let status = early.status;
+          while (Date.now() < deadline && status !== 'connected') {
+            await new Promise((resolve) => setTimeout(resolve, 250));
+            status = (await (await fetch(`${cli.url}/__bull-board-cli/status`)).json()).status;
+          }
+          expect(status).toBe('connected');
+          expect(cli.stderr()).not.toContain('Could not connect');
+        } finally {
+          await cli.stop();
+        }
+      } finally {
+        for (const socket of sockets) socket.destroy();
+        await new Promise((resolve) => slowProxy.close(resolve));
+      }
+    });
+
+    it('names the schemas that do have BullMQ tables when the one asked for has none', async () => {
+      const existing = schemaFor('exists');
+      const queue = new PostgresQueue(
+        'seeded',
+        { connection: connection(existing) },
+        createPostgresBackend
+      );
+      await queue.waitUntilReady();
+
+      try {
+        const { code, stderr } = await runToExit([
+          '--postgres',
+          POSTGRES_URL,
+          '--pg-schema',
+          `${existing}_typo`,
+          '--no-retry',
+          '--no-open',
+        ]);
+
+        expect(code).toBe(1);
+        expect(stderr).toContain(`Schema "${existing}_typo" has no BullMQ tables.`);
+        expect(stderr).toMatch(
+          new RegExp(`Schemas in this database that have them: [^.]*${existing}`)
+        );
+      } finally {
+        await queue.close();
+      }
+    });
+
+    it('waits on the diagnostic page until the schema is migrated, then goes live', async () => {
+      const schema = schemaFor('late');
+      const cli = await startCli([
+        '--postgres',
+        POSTGRES_URL,
+        '--pg-schema',
+        schema,
+        '--port',
+        '0',
+      ]);
+      const queue = new PostgresQueue(
+        'late',
+        { connection: connection(schema) },
+        createPostgresBackend
+      );
+
+      try {
+        const waiting = await fetch(`${cli.url}/`, { headers: { Accept: 'text/html' } });
+        expect(waiting.status).toBe(503);
+        expect(await waiting.text()).toContain(
+          `Schema &quot;${schema}&quot; has no BullMQ tables.`
+        );
+
+        await queue.add('seed', {});
+
+        const deadline = Date.now() + 15000;
+        let names: string[] = [];
+        while (Date.now() < deadline && !names.includes('late')) {
+          const response = await fetch(`${cli.url}/api/queues`);
+          if (response.status === 200) {
+            names = ((await response.json()) as { queues: Array<{ name: string }> }).queues.map(
+              (q) => q.name
+            );
+          }
+          if (!names.includes('late')) await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+
+        expect(names).toEqual(['late']);
+      } finally {
+        await cli.stop();
+        await queue.close();
       }
     });
   });

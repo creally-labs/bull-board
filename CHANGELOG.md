@@ -1,3 +1,30 @@
+### [v9.14.0](https://github.com/felixmosh/bull-board/compare/v9.13.2...v9.14.0)
+
+> 2026-11-21
+
+### Features
+- serve BullMQ v6 queues stored in PostgreSQL (#1537) (Aleksander Stós) [`dcf070f`](https://github.com/felixmosh/bull-board/pull/1537)
+
+### Bug Fixes
+- make h3 an optional peer so the host app's copy is used (#1543) (Aleksander Stós) [`7990812`](https://github.com/felixmosh/bull-board/pull/1543)
+- keep the job flow card at a fixed height with long job data (#1539) (Aleksander Stós) [`6a77335`](https://github.com/felixmosh/bull-board/pull/1539)
+
+### [v9.13.2](https://github.com/felixmosh/bull-board/compare/v9.13.1...v9.13.2)
+
+> 2026-11-16
+
+### Bug Fixes
+- dedupe lock file (Felix Mosheev) [`16ab34f`](https://github.com/felixmosh/bull-board/commit/16ab34f0bc6dabbe86ab9e8f4e6a96bd95e4941d)
+- build fails due to missing typescript (Felix Mosheev) [`383a529`](https://github.com/felixmosh/bull-board/commit/383a529be41a991751a612d060d88cdc8e287897)
+- stop delayed-job wait inflation, latency double counts and purged history returning (#1532) (Aleksander Stós) [`05668ea`](https://github.com/felixmosh/bull-board/pull/1532)
+- TLS for every connection mode, including --cluster (#1531) (Aleksander Stós) [`b4bae36`](https://github.com/felixmosh/bull-board/pull/1531)
+
+### Dependency Updates
+- bump the minor-and-patch group with 21 updates (#1534) (@dependabot[bot]) [`c176dab`](https://github.com/felixmosh/bull-board/pull/1534)
+
+### Documentation
+- mention express-compatible frameworks (#1533) (Nigro Simone) [`ef0ddac`](https://github.com/felixmosh/bull-board/pull/1533)
+
 ### [v9.13.1](https://github.com/felixmosh/bull-board/compare/v9.13.0...v9.13.1)
 
 > 2026-11-12
