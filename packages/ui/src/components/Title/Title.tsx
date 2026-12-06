@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useLocation } from 'react-router-dom';
 import { useActiveQueue } from '../../hooks/useActiveQueue';
 import { useMobileQuery } from '../../hooks/useMobileQuery';
+import { getQueueBoardConfig } from '../../queueBoard/config';
 import { QueueRateBadge } from '../../queueBoard/QueueRateBadge';
 import { Button } from '../Button/Button';
 import { InfoIcon } from '../Icons/Info';
@@ -27,9 +28,9 @@ export const Title = () => {
   const [infoOpen, setInfoOpen] = useState(false);
   const { pathname } = useLocation();
 
-  const pageTitleKey = queue
-    ? undefined
-    : PAGE_TITLE_KEYS[pathname as keyof typeof PAGE_TITLE_KEYS];
+  const hasViewTabs = pathname === '/' && !!getQueueBoardConfig();
+  const pageTitleKey =
+    queue || hasViewTabs ? undefined : PAGE_TITLE_KEYS[pathname as keyof typeof PAGE_TITLE_KEYS];
 
   if (pageTitleKey) {
     return isMobile ? (
